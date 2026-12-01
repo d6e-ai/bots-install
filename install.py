@@ -5,11 +5,13 @@ import argparse
 import base64
 import fcntl
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -20,13 +22,17 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-# The existing D6E Bots release anchor. Downloaded files cannot replace it.
+# The D6E Bots release trust anchor. Downloaded files cannot replace it.
 ANCHOR = b"""-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAdp+CWRm6uh1EH3NOkm5XsF73L4RQhVHYGnFlVfjU+1E=
+MCowBQYDK2VwAyEA9micKr2PfGq/Kr2I0IUxp6C50HGkEfwLriT8wefhCiI=
 -----END PUBLIC KEY-----
 """
 DEFAULT_ORIGIN = "https://www.d6e.ai"
 TOKEN_ENV = "D6E_BOTS_ENROLLMENT_TOKEN"
+USER_AGENT = "D6E-Bots-Installer/0.38 (+https://github.com/d6e-ai/bots-install)"
+OPENSSL = "/usr/bin/openssl"
+DOWNLOAD_ATTEMPTS = 3
+RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504}
 POLICY_DOMAIN = b"d6e-bots-release-publishers-v1\n"
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 RELEASE_STATE = Path("/usr/local/lib/d6e-bots")
@@ -95,7 +101,7 @@ def verifies(directory, key, message_path, signature_path):
     key_path = directory / "verification-key"
     key_path.write_bytes(key)
     result = subprocess.run(
-        ["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-rawin",
+        [OPENSSL, "pkeyutl", "-verify", "-pubin", "-rawin",
          "-inkey", str(key_path), "-in", str(message_path), "-sigfile", str(signature_path)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
     )
@@ -130,26 +136,58 @@ def publisher_policy(data, directory):
     return policy, payload
 
 
+def transient_download_error(error):
+    return isinstance(error, (TimeoutError, ConnectionError, IncompleteRead)) or (
+        isinstance(error, socket.gaierror) and error.errno == socket.EAI_AGAIN
+    )
+
+
 def fetch(opener, source, token, name, target, limit, version=None):
     url = f"{source}/bots/api/releases/{name}"
     if version:
         url += f"?version={version}"
-    request = Request(url, headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-cache"})
-    size = 0
-    try:
-        with opener.open(request, timeout=60) as response, target.open("wb") as output:
-            while block := response.read(1024 * 1024):
-                size += len(block)
-                if size > limit:
+    request = Request(url, headers={
+        "Authorization": f"Bearer {token}",
+        "Cache-Control": "no-cache",
+        "User-Agent": USER_AGENT,
+    })
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with opener.open(request, timeout=60) as response, target.open("wb") as output:
+                length = response.headers.get("Content-Length")
+                try:
+                    expected = int(length) if length is not None else None
+                except ValueError as error:
+                    raise InstallError(f"{name} has an invalid download size") from error
+                if expected is not None and expected < 0:
+                    raise InstallError(f"{name} has an invalid download size")
+                if expected is not None and expected > limit:
                     raise InstallError(f"{name} is too large")
-                output.write(block)
-    except HTTPError as error:
-        error.close()
-        raise InstallError(f"could not download {name}; check your Console enrollment token") from error
-    except (URLError, TimeoutError, OSError) as error:
-        raise InstallError(f"could not download {name}; check your Console enrollment token") from error
-    if size == 0:
-        raise InstallError(f"{name} is empty")
+                size = 0
+                while block := response.read(1024 * 1024):
+                    size += len(block)
+                    if size > limit:
+                        raise InstallError(f"{name} is too large")
+                    output.write(block)
+                if expected is not None and size < expected:
+                    raise IncompleteRead(b"", expected - size)
+                if size == 0:
+                    raise InstallError(f"{name} is empty")
+            return
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            if status in {401, 403}:
+                raise InstallError(f"could not download {name}; check your Console enrollment token") from error
+            if 300 <= status < 400:
+                raise InstallError(f"could not download {name}; the service returned a redirect") from error
+            if status not in RETRYABLE_HTTP or attempt == DOWNLOAD_ATTEMPTS:
+                raise InstallError(f"could not download {name} (HTTP {status})") from error
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+            cause = error.reason if isinstance(error, URLError) else error
+            if not transient_download_error(cause) or attempt == DOWNLOAD_ATTEMPTS:
+                raise InstallError(f"could not download {name}; check network access to the release service") from error
+        time.sleep(0.5 * attempt)
 
 
 def verify_checksums(directory, policy):
@@ -218,8 +256,7 @@ def remember_policy(directory, policy_data, policy, payload):
         info = RELEASE_STATE.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise InstallError("invalid release state directory")
-        if (RELEASE_STATE / "VERSION").exists():
-            raise InstallError("a Server is already installed; update it from the Console")
+        check_first_install()
         installed_anchor = RELEASE_STATE / "release-keys.pem"
         if installed_anchor.exists() and installed_anchor.read_bytes() != ANCHOR:
             raise InstallError("the installed Server has a different release anchor")
@@ -248,6 +285,40 @@ def remember_policy(directory, policy_data, policy, payload):
             Path(name).unlink(missing_ok=True)
 
 
+def check_first_install():
+    if (RELEASE_STATE / "VERSION").exists():
+        raise InstallError(
+            "a Server is already installed; see the one-time manual migration for releases "
+            "before v0.38.0 or use the Console to update v0.38.0 and newer"
+        )
+
+
+def check_prerequisites():
+    if sys.version_info < (3, 11):
+        raise InstallError("install Python 3.11 or newer before running this installer")
+    if os.geteuid() != 0 or platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise InstallError("run with sudo on Linux x86-64")
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError as error:
+        raise InstallError("cannot identify the host OS; use Debian 12/13 or Ubuntu 24.04") from error
+    if (release.get("ID"), release.get("VERSION_ID")) not in {
+        ("debian", "12"), ("debian", "13"), ("ubuntu", "24.04"),
+    }:
+        raise InstallError("unsupported OS; use Debian 12/13 or Ubuntu 24.04")
+    if not Path("/dev/kvm").exists():
+        raise InstallError("this host needs KVM")
+    try:
+        version = subprocess.run(
+            [OPENSSL, "version"], capture_output=True, check=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise InstallError("install OpenSSL 3 or newer before running this installer") from error
+    match = re.match(rb"OpenSSL ([0-9]+)\.", version)
+    if match is None or int(match[1]) < 3:
+        raise InstallError("install OpenSSL 3 or newer before running this installer")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bots-origin", default=DEFAULT_ORIGIN)
@@ -256,12 +327,8 @@ def main():
     args = parser.parse_args()
     token = os.environ.pop(TOKEN_ENV, "")
     try:
-        if os.geteuid() != 0 or platform.system() != "Linux" or platform.machine() != "x86_64":
-            raise InstallError("run with sudo on Linux x86-64")
-        if not Path("/dev/kvm").exists():
-            raise InstallError("this host needs KVM")
-        if not Path("/usr/bin/openssl").is_file():
-            raise InstallError("install OpenSSL before running this installer")
+        check_prerequisites()
+        check_first_install()
         if not re.fullmatch(r"d6et_[A-Za-z0-9_-]+", token):
             raise InstallError(f"provide an enrollment token from the Console in {TOKEN_ENV}")
         bots = origin(args.bots_origin)
