@@ -3,7 +3,7 @@
 This repository publishes the verifier used to install D6E Bots from the Console.
 The Server and guest binaries are served by D6E to holders of a Console enrollment token.
 
-For a fresh Linux x86-64 host with KVM, Python 3.11 or newer, OpenSSL, and Bash:
+For a fresh Linux x86-64 host with KVM, Python 3.11 or newer, OpenSSL 3, and Bash:
 
 1. In [D6E Bots Console](https://www.d6e.ai/bots/console), create a Server enrollment token.
 2. Download `install.py` from an [official release in this repository](https://github.com/d6e-ai/bots-install/releases).
@@ -13,7 +13,8 @@ For a fresh Linux x86-64 host with KVM, Python 3.11 or newer, OpenSSL, and Bash:
 read -rsp 'Console enrollment token: ' D6E_BOTS_ENROLLMENT_TOKEN
 printf '\n'
 export D6E_BOTS_ENROLLMENT_TOKEN
-sudo --preserve-env=D6E_BOTS_ENROLLMENT_TOKEN python3 ./install.py
+sudo --preserve-env=D6E_BOTS_ENROLLMENT_TOKEN python3 -I ./install.py \
+  --download-origin https://d6e-bots.d6e.workers.dev
 unset D6E_BOTS_ENROLLMENT_TOKEN
 ```
 
