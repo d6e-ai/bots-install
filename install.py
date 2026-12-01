@@ -31,6 +31,7 @@ POLICY_DOMAIN = b"d6e-bots-release-publishers-v1\n"
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 RELEASE_STATE = Path("/usr/local/lib/d6e-bots")
 UPDATE_LOCK = Path("/run/d6e-bots-update.lock")
+INSTALL_LOCK = Path("/run/d6e-bots-install.lock")
 POLICY_FILE = "release-publishers.json"
 POLICY_LIMIT = 16 * 1024
 SMALL_LIMIT = 64 * 1024
@@ -62,6 +63,10 @@ def origin(value):
     ):
         raise InstallError("specify an HTTPS service origin")
     return value.rstrip("/")
+
+
+def lock_file(path):
+    return os.fdopen(os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600), "rb")
 
 
 def decode_json_object(data, fields):
@@ -205,7 +210,7 @@ def download_release(source, token, directory):
 
 
 def remember_policy(directory, policy_data, policy, payload):
-    with os.fdopen(os.open(UPDATE_LOCK, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600), "rb") as lock:
+    with lock_file(UPDATE_LOCK) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if policy["expires_at"] <= int(time.time()):
             raise InstallError("the release publisher list has expired")
@@ -261,19 +266,26 @@ def main():
             raise InstallError(f"provide an enrollment token from the Console in {TOKEN_ENV}")
         bots = origin(args.bots_origin)
         source = origin(args.download_origin)
-        with tempfile.TemporaryDirectory(prefix="d6e-bots-install-") as temporary:
-            directory = Path(temporary)
-            policy_data, policy, payload = download_release(source, token, directory)
-            remember_policy(directory, policy_data, policy, payload)
-            for binary in BINARIES:
-                (directory / binary).chmod(0o755)
-            command = ["/usr/bin/bash", str(directory / "install-linux-server.sh"),
-                       "--server-bin", str(directory / "d6e-bots"),
-                       "--guest-agent", str(directory / "d6e-bots-guest"),
-                       "--bots-origin", bots]
-            if args.name:
-                command.extend(("--name", args.name))
-            return subprocess.run(command, cwd=directory, env={**os.environ, TOKEN_ENV: token}).returncode
+        with lock_file(INSTALL_LOCK) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise InstallError("another first installation is already running") from error
+            with tempfile.TemporaryDirectory(prefix="d6e-bots-install-") as temporary:
+                directory = Path(temporary)
+                policy_data, policy, payload = download_release(source, token, directory)
+                remember_policy(directory, policy_data, policy, payload)
+                for binary in BINARIES:
+                    (directory / binary).chmod(0o755)
+                command = ["/usr/bin/bash", str(directory / "install-linux-server.sh"),
+                           "--server-bin", str(directory / "d6e-bots"),
+                           "--guest-agent", str(directory / "d6e-bots-guest"),
+                           "--bots-origin", bots]
+                if args.name:
+                    command.extend(("--name", args.name))
+                return subprocess.run(
+                    command, cwd=directory, env={**os.environ, TOKEN_ENV: token}, umask=0o022,
+                ).returncode
     except (InstallError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"bots-install: {error}", file=sys.stderr)
         return 1
